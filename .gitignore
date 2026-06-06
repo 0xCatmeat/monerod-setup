@@ -1,0 +1,22 @@
+# Secrets & credentials
+.env
+*.env
+rpc_credentials
+*.key
+*.pem
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Editor temp files
+*.swp
+*.swo
+*~
+
+# Local test/download artifacts
+*.log
+hashes.txt
+*.asc
+*.sig
+monero-linux-*.tar.bz2
