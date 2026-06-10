@@ -1,20 +1,20 @@
 # monerod-setup
 
 A single script that sets up a self-hosted Monero daemon on Debian or Ubuntu.
-It grabs the official Monero CLI binaries, checks them properly (GPG plus
-SHA256), writes a sane daemon config, and optionally wires up Tor, UFW, a
-systemd service, and the Monero Research Lab spy-node ban list.
+It grabs the official Monero CLI binaries, verifies them (GPG plus SHA256),
+writes a sane daemon config, and optionally wires up Tor, a systemd service, and
+the Monero Research Lab spy-node ban list.
 
-Run it with no flags worth fussing over and you get a private pruned node with
-local-only RPC. That is the setup most people actually want: good enough for a
-personal wallet or a local dashboard, without exposing anything to the internet.
+Run it with no flags and you get a private pruned node with local-only RPC.
+That's the setup most people actually want: good enough for a personal wallet
+or a local dashboard, without exposing RPC to the internet.
 
 What makes it nice to run:
 
-- **Verified before it runs.** Every binary is checked against binaryFate's GPG signature and a SHA256 from the signed hash file. If anything looks off, the install stops instead of running something it cannot trust.
-- **Private by default.** RPC stays on `127.0.0.1`, `hide-my-port` is on, and nothing is exposed to the internet unless you ask for it.
-- **Tor when you want it.** One flag puts the node behind a hidden service so a remote wallet can reach it over `.onion`.
-- **Set and forget.** It writes a hardened systemd unit and a weekly timer that keeps the Monero Research Lab spy-node ban list fresh.
+- **Verified before it runs.** Every binary is checked against binaryFate's GPG signature and a SHA256 from the signed hash file. If anything looks off, the install stops instead of running something it can't trust.
+- **Private by default.** RPC stays on `127.0.0.1` and `hide-my-port` is on. The node still uses clearnet P2P to sync.
+- **Tor when you want it.** One flag adds a hidden service so a remote wallet can reach restricted RPC over `.onion`.
+- **Set and forget.** By default it writes a hardened systemd unit and a weekly timer that keeps the Monero Research Lab spy-node ban list fresh.
 
 ## Contents
 
@@ -23,7 +23,10 @@ What makes it nice to run:
 - [Quick start](#quick-start)
 - [Common setups](#common-setups)
 - [What it installs](#what-it-installs)
+- [Public P2P vs public RPC](#public-p2p-vs-public-rpc)
+- [Firewall notes](#firewall-notes)
 - [Options](#options)
+- [What dry-run does not verify](#what-dry-run-does-not-verify)
 - [How the binaries get verified](#how-the-binaries-get-verified)
 - [Checking on the node](#checking-on-the-node)
 - [Tor](#tor)
@@ -39,7 +42,7 @@ What makes it nice to run:
 - Free disk: around 200 GB for a pruned node, 400 GB for a full one
 - A working internet connection during install
 
-If you are low on disk the script warns you but keeps going, so it is on you to
+If you're low on disk the script warns you but keeps going, so it's on you to
 make sure there is room.
 
 ## Download
@@ -61,15 +64,33 @@ chmod +x monerod-setup.sh
 
 ## Quick start
 
+Default private pruned node:
+
+```bash
+sudo ./monerod-setup.sh
+```
+
+Guided terminal setup:
+
+```bash
+sudo ./monerod-setup.sh --interactive
+```
+
+You can preview the guided setup without changing the machine:
+
+```bash
+./monerod-setup.sh --interactive --dry-run
+```
+
 Pruned node with a Tor hidden service:
 
 ```bash
 sudo ./monerod-setup.sh --node-type pruned --tor
 ```
 
-It asks for an RPC password (hit Enter to have it generate a random one). The
-service gets installed but not started, so nothing happens until you say so.
-Read the summary it prints, then start it:
+It asks for an RPC password. Press Enter to generate a random one (input is
+hidden). The service installs but doesn't start until you say so. Read the
+summary, then start it:
 
 ```bash
 sudo systemctl start monerod
@@ -80,14 +101,23 @@ sudo journalctl -u monerod -f
 ## Common setups
 
 ```bash
+# Default private pruned node, clearnet P2P, local RPC only
+sudo ./monerod-setup.sh
+
+# Guided setup with prompts
+sudo ./monerod-setup.sh --interactive
+
+# Preview a guided setup without installing anything
+./monerod-setup.sh --interactive --dry-run
+
 # Private pruned node, clearnet P2P, local RPC only
 sudo ./monerod-setup.sh --node-type pruned
 
 # Private pruned node you can reach over Tor
 sudo ./monerod-setup.sh --node-type pruned --tor
 
-# Full public node with Tor and a firewall
-sudo ./monerod-setup.sh --node-type full --public-node --tor --ufw
+# Full node advertising P2P, with Tor
+sudo ./monerod-setup.sh --node-type full --public-p2p --tor
 
 # Full node, no bootstrap helper
 sudo ./monerod-setup.sh --node-type full --no-bootstrap
@@ -110,30 +140,80 @@ sudo ./monerod-setup.sh --data-dir /mnt/monero \
 - Logs at `/var/log/monero/monerod.log`
 - A Tor hidden service in `/var/lib/tor/monerod/`, if you pass `--tor`
 - A systemd unit at `/etc/systemd/system/monerod.service`, unless you skip it
-- A weekly timer that refreshes the ban list, unless you skip that too
+- A weekly timer that refreshes the ban list, unless you skip the ban list or systemd
 
-Restricted RPC binds to `127.0.0.1:18089` and nothing else. It never touches the
-clearnet internet. If you want to reach it from another machine, use `--tor` and
-connect through the `.onion` address.
+Clearnet RPC binds to `127.0.0.1:18089` and nothing else. The node can still use
+clearnet P2P to sync and relay blocks. If you want to reach RPC from another
+machine, use `--tor` and connect through the `.onion` address.
+
+## Public P2P vs public RPC
+
+`--public-p2p` makes your node easier for other Monero nodes to discover. It
+removes `hide-my-port`, writes Monero's `public-node=1` setting, and accepts
+more inbound P2P peers.
+
+It doesn't create a public clearnet RPC endpoint. Restricted RPC stays on
+`127.0.0.1:18089`. If `--tor` is enabled, the script adds onion RPC on port
+`18089` so your own remote wallet can connect over Tor with the RPC login.
+
+`--public-node` also works as an alias, but `--public-p2p` is clearer about what
+the script exposes.
+
+## Firewall notes
+
+The script doesn't change firewall rules. Setups vary too much across
+environments for the installer to handle safely.
+
+For most private nodes, you don't need to open anything. The node can make
+outbound P2P connections, and restricted RPC stays on `127.0.0.1:18089`.
+
+If you want inbound clearnet P2P peers, allow TCP port `18080` in the firewall
+you actually use. With UFW, that looks like:
+
+```bash
+sudo ufw allow 18080/tcp comment "Monero P2P"
+```
+
+With firewalld:
+
+```bash
+sudo firewall-cmd --permanent --add-port=18080/tcp
+sudo firewall-cmd --reload
+```
+
+If the server is behind a router or cloud firewall, allow or forward `18080/tcp`
+there too. Don't expose `18089` on clearnet. That's restricted RPC. For remote
+wallet access, use `--tor` and connect through the `.onion` address.
 
 ## Options
 
 | Flag | Default | What it does |
 |---|---:|---|
 | `--node-type full\|pruned` | `pruned` | Full or pruned blockchain storage. |
-| `--data-dir PATH` | `/var/lib/monero` | Where the blockchain lives. |
-| `--rpc-user USER` | `monero` | Restricted RPC username. |
-| `--rpc-password PASS` | prompt | Set it here, or leave it and pick one at the prompt (Enter auto-generates). |
-| `--public-node` | off | Advertise as a public node and take more inbound peers. |
-| `--tor` | off | Install Tor and put the node behind a hidden service. |
+| `--data-dir PATH` | `/var/lib/monero` | Dedicated parent directory for blockchain data. System paths, temporary paths, home directories, and paths with whitespace are refused. |
+| `--rpc-user USER` | `monero` | Restricted RPC username. Use letters, numbers, dots, underscores, or hyphens. |
+| `--rpc-password PASS` | prompt | Set it here, or leave it and pick one at the prompt. Press Enter at the prompt to generate a random password. Spaces and `:` are refused because they can break `rpc-login=user:password`. |
+| `--public-p2p` | off | Advertise P2P and take more inbound peers. Clearnet RPC still stays on localhost. |
+| `--public-node` | off | Same behavior as `--public-p2p`, kept as an alias. |
+| `--tor` | off | Use an existing Tor install, or install Tor if missing, then create a hidden service. |
 | `--no-bootstrap` | off | Turn off the bootstrap helper during the first sync. |
 | `--bootstrap-addr ADDR` | `node.sethforprivacy.com:18089` | Which bootstrap daemon to lean on. |
 | `--bandwidth-down KBPS` | `8192` | Download cap in kB/s. `0` means unlimited. |
 | `--bandwidth-up KBPS` | `4096` | Upload cap in kB/s. `0` means unlimited. |
-| `--ufw` | off | Open P2P on the firewall, but only if SSH is already allowed. |
 | `--no-systemd` | off | Do not write a systemd service. |
 | `--no-ban-list` | off | Skip the spy-node ban list and its update timer. |
+| `--interactive` | off | Ask guided setup questions instead of making you compose flags. Any flags you pass first become the prompt defaults. |
+| `--dry-run` | off | Show the install plan and exit before package, file, service, or Tor changes. Useful with `--interactive`. |
 | `--help` | | Print usage and exit. |
+
+## What dry-run does not verify
+
+`--dry-run` is a planning check. It validates flags, rejects unsafe paths and
+bad RPC login values, runs the interactive prompts if you ask for them, prints
+the install plan, and exits before changing the machine.
+
+It doesn't download Monero, verify GPG signatures, install packages, check disk
+space, write systemd files, start Tor, or create the onion service.
 
 ## How the binaries get verified
 
@@ -154,9 +234,7 @@ A few other things it does to keep you out of trouble:
 
 - RPC stays on loopback unless you go through Tor.
 - `enable-dns-blocklist=1` always goes into the config.
-- `hide-my-port=1` is on unless you pass `--public-node`.
-- `--ufw` will not enable the firewall until it sees that your SSH port is
-  already allowed, so it cannot lock you out.
+- `hide-my-port=1` is on unless you pass `--public-p2p` or `--public-node`.
 - The systemd unit runs locked down: `ProtectSystem=strict`, `ProtectHome=yes`,
   `NoNewPrivileges=true`, and an empty `CapabilityBoundingSet`.
 
@@ -182,29 +260,26 @@ curl -s --digest -u monero:YOUR_PASSWORD \
 
 ## Tor
 
-When you pass `--tor`, the script installs Tor from the official Tor Project
-repo and sets up one hidden service that exposes two ports:
+When you pass `--tor`, the script uses an existing Tor installation if one is
+already present. If Tor is missing, it installs Tor from the official Tor
+Project repo. It then sets up one hidden service that exposes two ports:
 
 - `18089` is your restricted RPC. Point a remote wallet at
   `youronionaddress.onion:18089` and log in with the RPC user and password from
-  the install summary. This is the port you actually use day to day.
+  the install summary. This is the port you'll actually use day to day.
 - `18084` is an anonymous inbound P2P port. It lets other Tor users connect to
   your node, and the daemon advertises it with `anonymous-inbound` so your node
-  helps relay over Tor. It is not a sync or wallet port, so you do not connect
+  helps relay over Tor. It isn't a sync or wallet port, so you don't connect
   to it yourself.
 
-Outgoing transactions go through Tor too, via `tx-proxy`. The config keeps
-Dandelion++ cover traffic off (`disable_noise`) so your own transactions
-broadcast right away instead of waiting for the node to fill its onion
-connections. That is the reliable choice for a personal node and matches the
-example in monerod's own help text. If you would rather have the extra timing
-privacy, drop `,disable_noise` from the `tx-proxy` line in the config and
-restart.
+Transaction relay goes through Tor via `tx-proxy`. The config disables
+Dandelion++ cover traffic (`disable_noise`) so your transactions broadcast right
+away. That's the reliable choice for a personal node. To re-enable Dandelion++,
+remove `,disable_noise` from the `tx-proxy` line and restart.
 
-One thing to know: right after the first start, Tor needs a few minutes to
-publish the hidden service before anything can reach it. So if a wallet cannot
-connect immediately, give it a moment. You can test reachability yourself once
-`monerod` is up:
+Right after the first start, Tor needs a few minutes to publish the hidden
+service. If a wallet can't connect immediately, give it a moment. Test
+reachability once `monerod` is up:
 
 ```bash
 curl --socks5-hostname 127.0.0.1:9050 \
@@ -229,7 +304,7 @@ which means your wallet has nothing to talk to yet. The bootstrap daemon fills
 that gap: wallet queries and sync work right away through a remote node while
 your own node quietly catches up and verifies blocks in the background.
 
-Pass `--no-bootstrap` if you would rather sync purely from your own P2P
+Pass `--no-bootstrap` if you'd rather sync purely from your own P2P
 connections from block zero.
 
 ## Re-running it
@@ -245,7 +320,7 @@ new one and rewrites `rpc_credentials`. Anything already using the old password
 
 ## When something breaks
 
-Daemon will not start:
+Daemon won't start:
 
 ```bash
 sudo systemctl status monerod
@@ -259,11 +334,5 @@ sudo systemctl status tor
 sudo ls -l /var/lib/tor/monerod/
 ```
 
-`--ufw` bailed out: it does that on purpose when it cannot confirm your SSH port
-is allowed. Allow SSH, then re-run with `--ufw`:
-
-```bash
-sudo ufw allow 22/tcp
-```
-
-Swap in your real SSH port if it is not `22`.
+Need inbound clearnet peers? Open `18080/tcp` in your firewall or router. Keep
+restricted RPC on localhost or Tor. Don't expose `18089` on clearnet.
