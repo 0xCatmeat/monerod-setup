@@ -1,5 +1,8 @@
 # monerod-setup
 
+[![CI](https://github.com/0xCatmeat/monerod-setup/actions/workflows/ci.yml/badge.svg)](https://github.com/0xCatmeat/monerod-setup/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A single script that sets up a self-hosted Monero daemon on Debian or Ubuntu.
 It grabs the official Monero CLI binaries, verifies them (GPG plus SHA256),
 writes a sane daemon config, and optionally wires up Tor, a systemd service, and
@@ -89,8 +92,10 @@ sudo ./monerod-setup.sh --node-type pruned --tor
 ```
 
 It asks for an RPC password. Press Enter to generate a random one (input is
-hidden). The service installs but doesn't start until you say so. Read the
-summary, then start it:
+hidden). The login is saved to `/etc/monero/rpc_credentials`. The summary
+points there instead of echoing the password into your terminal scrollback.
+The service installs but doesn't start until you say so. Read the summary,
+then start it:
 
 ```bash
 sudo systemctl start monerod
@@ -141,10 +146,14 @@ sudo ./monerod-setup.sh --data-dir /mnt/monero \
 - A Tor hidden service in `/var/lib/tor/monerod/`, if you pass `--tor`
 - A systemd unit at `/etc/systemd/system/monerod.service`, unless you skip it
 - A weekly timer that refreshes the ban list, unless you skip the ban list or systemd
+- An install log at `/var/log/monero/install.log`
 
-Clearnet RPC binds to `127.0.0.1:18089` and nothing else. The node can still use
-clearnet P2P to sync and relay blocks. If you want to reach RPC from another
-machine, use `--tor` and connect through the `.onion` address.
+The restricted RPC the script configures binds to `127.0.0.1:18089`. monerod
+also opens its default unrestricted RPC on `127.0.0.1:18081`, which is also
+loopback-only, and it's what `monerod status` talks to. Neither is
+reachable from outside the machine. The node still uses clearnet P2P to sync
+and relay blocks. If you want to reach RPC from another machine, use `--tor`
+and connect through the `.onion` address.
 
 ## Public P2P vs public RPC
 
@@ -197,14 +206,24 @@ wallet access, use `--tor` and connect through the `.onion` address.
 | `--public-node` | off | Same behavior as `--public-p2p`, kept as an alias. |
 | `--tor` | off | Use an existing Tor install, or install Tor if missing, then create a hidden service. |
 | `--no-bootstrap` | off | Turn off the bootstrap helper during the first sync. |
-| `--bootstrap-addr ADDR` | `node.sethforprivacy.com:18089` | Which bootstrap daemon to lean on. |
-| `--bandwidth-down KBPS` | `8192` | Download cap in kB/s. `0` means unlimited. |
-| `--bandwidth-up KBPS` | `4096` | Upload cap in kB/s. `0` means unlimited. |
+| `--bootstrap-addr ADDR` | `node.sethforprivacy.com:18089` | Which bootstrap daemon to lean on. Also turns the bootstrap helper on. |
+| `--bandwidth-down KBPS` | `8192` | Download cap in kB/s. `0` means uncapped. |
+| `--bandwidth-up KBPS` | `4096` | Upload cap in kB/s. `0` means uncapped. |
 | `--no-systemd` | off | Do not write a systemd service. |
 | `--no-ban-list` | off | Skip the spy-node ban list and its update timer. |
 | `--interactive` | off | Ask guided setup questions instead of making you compose flags. Any flags you pass first become the prompt defaults. |
 | `--dry-run` | off | Show the install plan and exit before package, file, service, or Tor changes. Useful with `--interactive`. |
+| `--version` | | Print the script version and exit. |
 | `--help` | | Print usage and exit. |
+
+A note on `0` for the bandwidth caps: monerod has no real "unlimited" value.
+Passing `0` to monerod directly would be applied literally and throttle P2P
+traffic to a crawl, and `-1` just means "use monerod's built-in defaults"
+(2048 up / 8192 down). So when you ask for `0`, the script writes a limit
+high enough to never bind (1048576 kB/s) instead.
+
+Output respects the `NO_COLOR` environment variable, and colors are skipped
+automatically when stdout is not a terminal.
 
 ## What dry-run does not verify
 
@@ -235,8 +254,13 @@ A few other things it does to keep you out of trouble:
 - RPC stays on loopback unless you go through Tor.
 - `enable-dns-blocklist=1` always goes into the config.
 - `hide-my-port=1` is on unless you pass `--public-p2p` or `--public-node`.
+- The config, ban list, and credentials file are owned `root:monero`, so the
+  daemon can read them but a compromised daemon can't rewrite them.
 - The systemd unit runs locked down: `ProtectSystem=strict`, `ProtectHome=yes`,
-  `NoNewPrivileges=true`, and an empty `CapabilityBoundingSet`.
+  `NoNewPrivileges=true`, an empty `CapabilityBoundingSet`, plus kernel,
+  namespace, and address-family restrictions. `MemoryDenyWriteExecute` is left
+  out on purpose, since RandomX block verification JIT-compiles code and needs
+  writable-executable memory.
 
 ## Checking on the node
 
@@ -258,6 +282,14 @@ curl -s --digest -u monero:YOUR_PASSWORD \
   | python3 -m json.tool
 ```
 
+Or use monerod's own status command, which talks to the local RPC on
+`127.0.0.1:18081`. The RPC login covers that port too, so pass the user and
+let it prompt for the password:
+
+```bash
+monerod --rpc-login monero status
+```
+
 ## Tor
 
 When you pass `--tor`, the script uses an existing Tor installation if one is
@@ -265,8 +297,9 @@ already present. If Tor is missing, it installs Tor from the official Tor
 Project repo. It then sets up one hidden service that exposes two ports:
 
 - `18089` is your restricted RPC. Point a remote wallet at
-  `youronionaddress.onion:18089` and log in with the RPC user and password from
-  the install summary. This is the port you'll actually use day to day.
+  `youronionaddress.onion:18089` and log in with the RPC user and password
+  saved in `/etc/monero/rpc_credentials`. This is the port you'll actually use
+  day to day.
 - `18084` is an anonymous inbound P2P port. It lets other Tor users connect to
   your node, and the daemon advertises it with `anonymous-inbound` so your node
   helps relay over Tor. It isn't a sync or wallet port, so you don't connect
@@ -279,12 +312,17 @@ remove `,disable_noise` from the `tx-proxy` line and restart.
 
 Right after the first start, Tor needs a few minutes to publish the hidden
 service. If a wallet can't connect immediately, give it a moment. Test
-reachability once `monerod` is up:
+reachability once `monerod` is up (restricted RPC requires the login, so pass
+it with digest auth):
 
 ```bash
-curl --socks5-hostname 127.0.0.1:9050 \
+curl --digest -u monero:YOUR_PASSWORD \
+  --socks5-hostname 127.0.0.1:9050 \
   http://youronionaddress.onion:18089/get_info
 ```
+
+Even a `401 Unauthorized` reply proves the onion service is reachable. It
+means the request made it through Tor to monerod.
 
 ### Back up your onion keys
 

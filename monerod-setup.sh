@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-# Constants
+readonly VERSION="1.1.0"
 readonly MONERO_DL_BASE="https://downloads.getmonero.org/cli"
 readonly MONERO_HASHES_URL="https://www.getmonero.org/downloads/hashes.txt"
 readonly MONERO_GPG_KEY_URL="https://raw.githubusercontent.com/monero-project/monero/master/utils/gpg_keys/binaryfate.asc"
@@ -18,7 +18,6 @@ readonly LOG_FILE="/var/log/monero/install.log"
 readonly BAN_LIST_URL="https://raw.githubusercontent.com/Boog900/monero-ban-list/main/ban_list.txt"
 readonly BAN_LIST_PATH="/etc/monero/ban_list.txt"
 readonly BAN_LIST_UPDATER="/usr/local/bin/monero-update-ban-list"
-# Ban list signing keys and detached signatures.
 readonly BAN_LIST_BOOG900_KEY_URL="https://raw.githubusercontent.com/Cuprate/cuprate/main/misc/gpg_keys/boog900.asc"
 readonly BAN_LIST_RUCKNIUM_KEY_URL="https://rucknium.me/pgp.txt"
 readonly BAN_LIST_RUCKNIUM_KEY_FALLBACK="https://gist.githubusercontent.com/Rucknium/262526e37732241bb0e676c670b8c60d/raw"
@@ -46,19 +45,40 @@ SKIP_SYSTEMD=false
 INSTALL_BAN_LIST=true
 INTERACTIVE=false
 DRY_RUN=false
-# Color helpers (skip if not a tty)
-if [[ -t 1 ]]; then
-    BOLD='\033[1m';    RED='\033[0;31m';   GREEN='\033[0;32m'
-    YELLOW='\033[0;33m'; BLUE='\033[0;34m'; NC='\033[0m'
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    BOLD='\033[1m';      RED='\033[0;31m';  GREEN='\033[0;32m'
+    YELLOW='\033[0;33m'; BLUE='\033[0;34m'; ORANGE='\033[38;5;208m'; NC='\033[0m'
 else
-    BOLD=''; RED=''; GREEN=''; YELLOW=''; BLUE=''; NC=''
+    BOLD=''; RED=''; GREEN=''; YELLOW=''; BLUE=''; ORANGE=''; NC=''
 fi
 
-# Utility functions
+# Each function cleans its own temp dirs, this trap catches die() exits.
+TMP_PATHS=()
+cleanup_tmp() {
+    [[ ${#TMP_PATHS[@]} -gt 0 ]] || return 0
+    rm -rf -- "${TMP_PATHS[@]}"
+}
+trap cleanup_tmp EXIT
+
 info()  { echo -e "  ${BLUE}[*]${NC} $*"; }
 ok()    { echo -e "  ${GREEN}[+]${NC} $*"; }
 warn()  { echo -e "  ${YELLOW}[!]${NC} $*" >&2; }
 die()   { echo -e "  ${RED}[X]${NC} $*" >&2; exit 1; }
+
+CURRENT_STEP=0
+TOTAL_STEPS=0
+step() {
+    CURRENT_STEP=$((CURRENT_STEP + 1))
+    echo ""
+    echo -e "${BOLD}[${CURRENT_STEP}/${TOTAL_STEPS}]${NC} $*"
+}
+
+print_banner() {
+    echo ""
+    echo -e "  ${ORANGE}${BOLD}monerod-setup${NC} ${BOLD}v${VERSION}${NC}"
+    echo "  Verified Monero node installer for Debian/Ubuntu"
+    echo ""
+}
 
 log() {
     mkdir -p "$(dirname "$LOG_FILE")"
@@ -66,6 +86,19 @@ log() {
 }
 
 check_cmd() { command -v "$1" &>/dev/null; }
+
+format_bandwidth() {
+    if [[ "$1" -eq 0 ]]; then
+        echo "uncapped"
+    else
+        echo "$1 kB/s"
+    fi
+}
+
+# The generated updater carries an escaped copy of this awk. Keep them in sync.
+# shellcheck disable=SC2016  # $1 is awk syntax, not a shell expansion
+readonly BAN_COUNT_AWK='NF && $1 !~ /^#/ {n++} END {print n+0}'
+count_ban_entries() { awk "$BAN_COUNT_AWK" "$1"; }
 
 require_value() {
     local flag="$1"
@@ -205,8 +238,8 @@ ask_node_type() {
 
     echo "" >&2
     echo "  Node type:" >&2
-    echo "    1) Pruned node - recommended for most personal nodes" >&2
-    echo "    2) Full node - stores the full blockchain" >&2
+    echo "    1) Pruned node, recommended for most personal nodes" >&2
+    echo "    2) Full node, stores the full blockchain" >&2
     while true; do
         printf '  Choose node type [%s]: ' "$default_choice" >&2
         read -r answer
@@ -222,20 +255,31 @@ ask_node_type() {
 prompt_rpc_password() {
     local input
     echo "" >&2
-    printf '  RPC password (press Enter to generate random, no spaces or ":", input hidden): ' >&2
-    if [[ -t 0 ]]; then
-        read -r -s input
-    else
-        read -r input
-    fi
-    echo "" >&2
-    if [[ -z "$input" ]]; then
-        RPC_PASSWORD="$(generate_random_password)"
-        echo -e "  ${GREEN}[+]${NC} Generated a random RPC password" >&2
-    else
+    echo '  Set a password for restricted RPC. Input is hidden. No spaces or ":".' >&2
+    while true; do
+        printf '  RPC password (press Enter to generate one): ' >&2
+        # read fails when stdin's closed (automation), so fall back to
+        # autogeneration instead of dying under set -e.
+        if [[ -t 0 ]]; then
+            read -r -s input || input=""
+        else
+            read -r input || input=""
+        fi
+        echo "" >&2
+        if [[ -z "$input" ]]; then
+            RPC_PASSWORD="$(generate_random_password)"
+            ok "Generated a random RPC password" >&2
+            break
+        fi
+        # Don't die mid-install over a bad password, just ask again.
+        if [[ "$input" == *:* || "$input" =~ [[:space:]] ]]; then
+            warn 'Password cannot contain spaces or ":". Try again.'
+            continue
+        fi
         RPC_PASSWORD="$input"
-        echo -e "  ${GREEN}[+]${NC} Using provided RPC password" >&2
-    fi
+        ok "Using provided RPC password" >&2
+        break
+    done
     RPC_PASSWORD_AUTO=false
     echo "" >&2
 }
@@ -269,8 +313,8 @@ interactive_setup() {
         USE_BOOTSTRAP=false
     fi
 
-    BANDWIDTH_DOWN="$(ask_number "Download limit in kB/s, 0 for unlimited" "$BANDWIDTH_DOWN")"
-    BANDWIDTH_UP="$(ask_number "Upload limit in kB/s, 0 for unlimited" "$BANDWIDTH_UP")"
+    BANDWIDTH_DOWN="$(ask_number "Download limit in kB/s, 0 for uncapped" "$BANDWIDTH_DOWN")"
+    BANDWIDTH_UP="$(ask_number "Upload limit in kB/s, 0 for uncapped" "$BANDWIDTH_UP")"
 
     if ask_yes_no "Create a systemd service?" "$([[ "$SKIP_SYSTEMD" == true ]] && echo false || echo true)"; then
         SKIP_SYSTEMD=false
@@ -287,7 +331,7 @@ interactive_setup() {
     if $RPC_PASSWORD_AUTO; then
         prompt_rpc_password
     else
-        echo -e "  ${GREEN}[+]${NC} Using RPC password from --rpc-password" >&2
+        ok "Using RPC password from --rpc-password" >&2
         echo "" >&2
     fi
 }
@@ -309,20 +353,21 @@ ${BOLD}Options:${NC}
   --tor                   use or install Tor and configure hidden service
   --no-bootstrap          disable bootstrap daemon for initial sync
   --bootstrap-addr ADDR   bootstrap daemon address (default: node.sethforprivacy.com:18089)
-  --bandwidth-down KBPS   download limit in kB/s (default: 8192, 0=unlimited)
-  --bandwidth-up KBPS     upload limit in kB/s (default: 4096, 0=unlimited)
+  --bandwidth-down KBPS   download limit in kB/s (default: 8192, 0=uncapped)
+  --bandwidth-up KBPS     upload limit in kB/s (default: 4096, 0=uncapped)
   --no-systemd            skip systemd service creation
   --no-ban-list           skip ban list download and auto-update timer
   --interactive           guided terminal setup
   --dry-run               show the install plan and exit without changing anything
+  --version               show the script version
   --help                  show this help
 
 ${BOLD}Examples:${NC}
-  ${SCRIPT_NAME}                                 # private pruned node, local RPC only
-  ${SCRIPT_NAME} --interactive                   # guided terminal setup
-  ${SCRIPT_NAME} --interactive --dry-run         # test the guided setup safely
-  ${SCRIPT_NAME} --node-type pruned --tor         # pruned node with Tor
-  ${SCRIPT_NAME} --tor --public-p2p               # advertised P2P node with Tor
+  ${SCRIPT_NAME}                           # private pruned node, local RPC only
+  ${SCRIPT_NAME} --interactive             # guided terminal setup
+  ${SCRIPT_NAME} --interactive --dry-run   # test the guided setup safely
+  ${SCRIPT_NAME} --node-type pruned --tor  # pruned node with Tor
+  ${SCRIPT_NAME} --tor --public-p2p        # advertised P2P node with Tor
 
 ${BOLD}After install:${NC}
   sudo systemctl start monerod          # start the daemon
@@ -335,6 +380,7 @@ parse_flags() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --help)      usage ;;
+            --version)   echo "${SCRIPT_NAME} v${VERSION}"; exit 0 ;;
             --node-type) require_value "$1" "${2:-}"; NODE_TYPE="$2"; shift ;;
             --data-dir)  require_value "$1" "${2:-}"; DATA_DIR="$2"; shift ;;
             --rpc-user)  require_value "$1" "${2:-}"; RPC_USER="$2"; shift ;;
@@ -346,7 +392,7 @@ parse_flags() {
                 ;;
             --tor)          INSTALL_TOR=true ;;
             --no-bootstrap) USE_BOOTSTRAP=false ;;
-            --bootstrap-addr) require_value "$1" "${2:-}"; BOOTSTRAP_ADDR="$2"; shift ;;
+            --bootstrap-addr) require_value "$1" "${2:-}"; BOOTSTRAP_ADDR="$2"; USE_BOOTSTRAP=true; shift ;;
             --bandwidth-down) require_value "$1" "${2:-}"; BANDWIDTH_DOWN="$2"; shift ;;
             --bandwidth-up)   require_value "$1" "${2:-}"; BANDWIDTH_UP="$2"; shift ;;
             --no-systemd)  SKIP_SYSTEMD=true ;;
@@ -376,8 +422,8 @@ print_install_plan() {
     if $USE_BOOTSTRAP; then
         echo "    Bootstrap addr: ${BOOTSTRAP_ADDR}"
     fi
-    echo "    Download cap:   ${BANDWIDTH_DOWN} kB/s"
-    echo "    Upload cap:     ${BANDWIDTH_UP} kB/s"
+    echo "    Download cap:   $(format_bandwidth "$BANDWIDTH_DOWN")"
+    echo "    Upload cap:     $(format_bandwidth "$BANDWIDTH_UP")"
     if ! $SKIP_SYSTEMD; then
         echo "    Systemd unit:   yes"
     else
@@ -396,7 +442,7 @@ require_root() {
 preflight() {
     require_root
 
-    info "Running pre-flight checks..."
+    step "Running pre-flight checks..."
 
     if [[ "$(uname -s)" != "Linux" ]]; then
         die "This script only runs on Linux."
@@ -420,8 +466,13 @@ preflight() {
         esac
     fi
 
-    local free_kb
-    free_kb=$(df -k "$(dirname "$DATA_DIR")" 2>/dev/null | awk 'NR==2 {print $4}') || free_kb=0
+    # The data dir may not exist yet, so walk up until df has something to check.
+    local check_dir free_kb
+    check_dir="$(dirname "$DATA_DIR")"
+    while [[ ! -d "$check_dir" && "$check_dir" != "/" ]]; do
+        check_dir="$(dirname "$check_dir")"
+    done
+    free_kb=$(df -k "$check_dir" 2>/dev/null | awk 'NR==2 {print $4}') || free_kb=0
     local free_gb=$((free_kb / 1024 / 1024))
     if [[ "$NODE_TYPE" == "full" ]]; then
         if [[ $free_gb -lt 400 ]]; then
@@ -436,9 +487,8 @@ preflight() {
     ok "Pre-flight checks passed (arch: ${ARCH}, free: ~${free_gb} GB)"
 }
 
-# Install system dependencies
 install_dependencies() {
-    info "Installing system dependencies..."
+    step "Installing system dependencies..."
 
     # Debian ISO installs can leave stale cdrom sources.
     if [[ -f /etc/apt/sources.list ]]; then
@@ -454,9 +504,8 @@ install_dependencies() {
     ok "Dependencies installed"
 }
 
-# Create system user and directories
 setup_user_and_dirs() {
-    info "Setting up monero user and directories..."
+    step "Setting up monero user and directories..."
 
     if ! id monero &>/dev/null; then
         useradd --system --no-create-home --shell /usr/sbin/nologin monero
@@ -472,14 +521,14 @@ setup_user_and_dirs() {
     ok "Directories created and permissions set"
 }
 
-# Download and verify Monero binaries
 install_monero() {
-    info "Downloading and verifying the latest Monero CLI..."
+    step "Downloading and verifying the latest Monero CLI..."
 
     local tmpdir gpghome
     tmpdir="$(mktemp -d)"
     gpghome="$(mktemp -d)"
     chmod 700 "$gpghome"
+    TMP_PATHS+=("$tmpdir" "$gpghome")
     trap 'rm -rf "$tmpdir" "$gpghome"; trap - RETURN' RETURN
 
     # Import binaryFate's key from Monero's source repo, not a keyserver.
@@ -488,24 +537,21 @@ install_monero() {
     wget -qO "$keyfile" "$MONERO_GPG_KEY_URL" || die "Failed to download binaryFate GPG key"
     GNUPGHOME="$gpghome" gpg --quiet --import "$keyfile" 2>/dev/null || die "Failed to import binaryFate GPG key"
 
-    # Verify fingerprint
     if ! GNUPGHOME="$gpghome" gpg --list-keys --with-colons "$MONERO_GPG_FINGERPRINT" &>/dev/null; then
         die "GPG key fingerprint mismatch. Expected: $MONERO_GPG_FINGERPRINT. Aborting."
     fi
 
-    # Download and verify hashes.txt (clearsigned PGP document)
     info "  Downloading and verifying hash file..."
     wget -q "${MONERO_HASHES_URL}" -O "${tmpdir}/hashes.txt" || die "Failed to download hashes.txt"
 
-    # Verify inline GPG signature on the clearsigned document
+    # hashes.txt is clearsigned, so gpg verifies it directly.
     if ! GNUPGHOME="$gpghome" gpg --quiet --verify "${tmpdir}/hashes.txt" 2>/dev/null; then
         die "GPG signature verification of hashes.txt FAILED. Aborting."
     fi
     ok "  GPG signature verified"
 
-    # Read the archive name (and thus the version) straight from the signed hash
-    # file. getmonero.org publishes hashes only for the current release, so this
-    # always tracks the latest version without trusting an unverified string.
+    # The archive name (and version) comes from the signed hash file itself,
+    # so this always tracks the latest release without trusting an unsigned string.
     local archive
     archive="$(awk -v a="$ARCH" '$2 ~ ("^monero-linux-" a "-v[0-9].*\\.tar\\.bz2$") {print $2; exit}' "${tmpdir}/hashes.txt")"
     if [[ -z "$archive" ]]; then
@@ -518,7 +564,6 @@ install_monero() {
     info "  Downloading ${archive}..."
     wget -q --show-progress -O "${tmpdir}/${archive}" "${MONERO_DL_BASE}/${archive}" || die "Failed to download ${archive}"
 
-    # Verify SHA256 against the signed hash file
     info "  Verifying SHA256 hash..."
     local expected actual
     expected="$(awk -v f="$archive" '$2 == f {print $1; exit}' "${tmpdir}/hashes.txt")"
@@ -542,29 +587,28 @@ install_monero() {
     ok "Monero ${version} installed to /usr/local/bin/"
 }
 
-# Download MRL spy-node ban list
 download_ban_list() {
-    info "Downloading and verifying Monero Research Lab spy-node ban list..."
+    step "Downloading and verifying Monero Research Lab spy-node ban list..."
 
     local tmpdir gpghome
     tmpdir="$(mktemp -d)"
     gpghome="$(mktemp -d)"
     chmod 700 "$gpghome"
+    TMP_PATHS+=("$tmpdir" "$gpghome")
     trap 'rm -rf "$tmpdir" "$gpghome"; trap - RETURN' RETURN
 
-    # Download ban list and three detached signatures
-    wget -qO "${tmpdir}/ban_list.txt"  "$BAN_LIST_URL"             || { warn "Could not download ban list - skipping.";             return 0; }
-    wget -qO "${tmpdir}/boog900.sig"   "$BAN_LIST_BOOG900_SIG_URL" || { warn "Could not download boog900 signature - skipping.";   return 0; }
-    wget -qO "${tmpdir}/Rucknium.sig"  "$BAN_LIST_RUCKNIUM_SIG_URL"|| { warn "Could not download Rucknium signature - skipping."; return 0; }
-    wget -qO "${tmpdir}/jeffro256.sig" "$BAN_LIST_JEFFRO256_SIG_URL"|| { warn "Could not download jeffro256 signature - skipping."; return 0; }
+    wget -qO "${tmpdir}/ban_list.txt"  "$BAN_LIST_URL"             || { warn "Could not download ban list, skipping.";             return 0; }
+    wget -qO "${tmpdir}/boog900.sig"   "$BAN_LIST_BOOG900_SIG_URL" || { warn "Could not download boog900 signature, skipping.";   return 0; }
+    wget -qO "${tmpdir}/Rucknium.sig"  "$BAN_LIST_RUCKNIUM_SIG_URL"|| { warn "Could not download Rucknium signature, skipping."; return 0; }
+    wget -qO "${tmpdir}/jeffro256.sig" "$BAN_LIST_JEFFRO256_SIG_URL"|| { warn "Could not download jeffro256 signature, skipping."; return 0; }
 
     # Keep ban-list verification in an isolated keyring.
     info "  Importing ban list signing keys..."
-    wget -qO "${tmpdir}/boog900.asc"   "$BAN_LIST_BOOG900_KEY_URL"  || { warn "Could not download boog900 key - skipping ban list.";   return 0; }
+    wget -qO "${tmpdir}/boog900.asc"   "$BAN_LIST_BOOG900_KEY_URL"  || { warn "Could not download boog900 key, skipping ban list.";   return 0; }
     wget -qO "${tmpdir}/rucknium.asc"  "$BAN_LIST_RUCKNIUM_KEY_URL" \
         || wget -qO "${tmpdir}/rucknium.asc" "$BAN_LIST_RUCKNIUM_KEY_FALLBACK" \
-        || { warn "Could not download Rucknium key - skipping ban list."; return 0; }
-    wget -qO "${tmpdir}/jeffro256.asc" "$BAN_LIST_JEFFRO256_KEY_URL" || { warn "Could not download jeffro256 key - skipping ban list."; return 0; }
+        || { warn "Could not download Rucknium key, skipping ban list."; return 0; }
+    wget -qO "${tmpdir}/jeffro256.asc" "$BAN_LIST_JEFFRO256_KEY_URL" || { warn "Could not download jeffro256 key, skipping ban list."; return 0; }
 
     GNUPGHOME="$gpghome" gpg --quiet --import \
         "${tmpdir}/boog900.asc" "${tmpdir}/rucknium.asc" "${tmpdir}/jeffro256.asc" 2>/dev/null
@@ -574,7 +618,7 @@ download_ban_list() {
     for pair in "boog900:${BAN_LIST_BOOG900_FP}" "Rucknium:${BAN_LIST_RUCKNIUM_FP}" "jeffro256:${BAN_LIST_JEFFRO256_FP}"; do
         local signer="${pair%%:*}" fp="${pair##*:}"
         if ! GNUPGHOME="$gpghome" gpg --list-keys --with-colons "$fp" &>/dev/null; then
-            warn "GPG fingerprint mismatch for ${signer} (expected ${fp}) - skipping ban list."
+            warn "GPG fingerprint mismatch for ${signer} (expected ${fp}), skipping ban list."
             fp_ok=false
         fi
     done
@@ -586,26 +630,26 @@ download_ban_list() {
         if ! GNUPGHOME="$gpghome" gpg --status-fd 1 --verify \
                 "${tmpdir}/${signer}.sig" "${tmpdir}/ban_list.txt" 2>/dev/null \
                 | grep -q "^\[GNUPG:\] GOODSIG"; then
-            warn "Signature verification failed for ${signer} - skipping ban list."
+            warn "Signature verification failed for ${signer}, skipping ban list."
             sigs_ok=false
         fi
     done
     $sigs_ok || return 0
 
     local entry_count
-    entry_count="$(grep -cv '^\s*#\|^\s*$' "${tmpdir}/ban_list.txt" 2>/dev/null || echo 0)"
+    entry_count="$(count_ban_entries "${tmpdir}/ban_list.txt")"
     if [[ "$entry_count" -lt 10 ]]; then
-        warn "Ban list appears invalid (${entry_count} entries) - skipping."
+        warn "Ban list appears invalid (${entry_count} entries), skipping."
         return 0
     fi
 
-    install -m 640 -o monero -g monero "${tmpdir}/ban_list.txt" "$BAN_LIST_PATH"
+    # root:monero, the daemon can read the list but can't rewrite it.
+    install -m 640 -o root -g monero "${tmpdir}/ban_list.txt" "$BAN_LIST_PATH"
     ok "Ban list installed and GPG-verified: ${entry_count} entries -> ${BAN_LIST_PATH}"
 }
 
-# Generate monerod.conf
 generate_config() {
-    info "Generating /etc/monero/monerod.conf..."
+    step "Generating /etc/monero/monerod.conf..."
 
     if $RPC_PASSWORD_AUTO; then
         prompt_rpc_password
@@ -616,8 +660,15 @@ generate_config() {
     local out_peers=16
     $PUBLIC_P2P && in_peers=48
 
+    # monerod doesn't have a real "unlimited". -1 just means the built-in
+    # default (2048 up / 8192 down) and 0 gets applied literally, which chokes
+    # P2P. So 0 maps to a limit that'll never bind (1 GiB/s).
+    local limit_down="$BANDWIDTH_DOWN" limit_up="$BANDWIDTH_UP"
+    [[ "$BANDWIDTH_DOWN" -eq 0 ]] && limit_down=1048576
+    [[ "$BANDWIDTH_UP" -eq 0 ]] && limit_up=1048576
+
     cat > /etc/monero/monerod.conf << EOF
-# Monero daemon configuration - generated $(date)
+# Monero daemon configuration, generated $(date)
 data-dir=${DATA_DIR}/.bitmonero
 log-file=/var/log/monero/monerod.log
 log-level=0
@@ -625,15 +676,15 @@ no-igd=1
 no-zmq=1
 enable-dns-blocklist=1
 check-updates=disabled
-# Local-only RPC: disable auto-ban so wallet retries do not lock out local scripts.
+# Local-only RPC: disable auto-ban so wallet retries don't lock out local scripts.
 disable-rpc-ban=1
 rpc-restricted-bind-ip=127.0.0.1
 rpc-restricted-bind-port=18089
 rpc-login=${RPC_USER}:${RPC_PASSWORD}
 out-peers=${out_peers}
 in-peers=${in_peers}
-limit-rate-up=${BANDWIDTH_UP}
-limit-rate-down=${BANDWIDTH_DOWN}
+limit-rate-up=${limit_up}
+limit-rate-down=${limit_down}
 db-sync-mode=fastest:async:1000
 pad-transactions=1
 EOF
@@ -658,20 +709,30 @@ EOF
         echo "ban-list=${BAN_LIST_PATH}" >> /etc/monero/monerod.conf
     fi
 
-    chown monero:monero /etc/monero/monerod.conf
+    # root:monero, the daemon can read its config but can't rewrite it.
+    chown root:monero /etc/monero/monerod.conf
     chmod 640 /etc/monero/monerod.conf
 
+    {
+        echo "# Monero RPC credentials, $(date)"
+        echo "rpc-login=${RPC_USER}:${RPC_PASSWORD}"
+    } > /etc/monero/rpc_credentials
+    chown root:monero /etc/monero/rpc_credentials
+    chmod 640 /etc/monero/rpc_credentials
+
     ok "Config written with RPC user: ${RPC_USER}"
+    ok "RPC login saved to /etc/monero/rpc_credentials"
 }
 
-# Install and configure Tor
 setup_tor() {
-    # Install Tor if missing
+    step "Setting up Tor hidden service..."
+
     if ! check_cmd tor; then
-        info "Installing Tor from official Tor Project repo..."
+        info "  Installing Tor from official Tor Project repo..."
         local tor_keyring="/usr/share/keyrings/tor-archive-keyring.gpg"
         local tmpdir keyfile
         tmpdir="$(mktemp -d)"
+        TMP_PATHS+=("$tmpdir")
         trap 'rm -rf "$tmpdir"; trap - RETURN' RETURN
         keyfile="${tmpdir}/tor.asc"
 
@@ -694,10 +755,9 @@ setup_tor() {
         apt-get update -qq
         apt-get install -y -qq tor deb.torproject.org-keyring > /dev/null
     else
-        info "Using existing Tor installation..."
+        info "  Using existing Tor installation..."
     fi
 
-    # Configure hidden service
     local torrc="/etc/tor/torrc"
 
     if ! grep -q "HiddenServiceDir /var/lib/tor/monerod" "$torrc" 2>/dev/null; then
@@ -718,14 +778,18 @@ EOF
     while [[ ! -f /var/lib/tor/monerod/hostname ]]; do
         sleep 1
         waited=$((waited + 1))
+        printf '.' >&2
         if [[ $waited -gt 30 ]]; then
+            echo "" >&2
             die "Tor hostname file not created after 30 seconds. Check 'systemctl status tor'."
         fi
     done
+    if [[ $waited -gt 0 ]]; then
+        echo "" >&2
+    fi
     ONION_ADDR="$(cat /var/lib/tor/monerod/hostname)"
     ok "  Tor hidden service ready: ${ONION_ADDR}"
 
-    # Append Tor-specific config to monerod.conf
     cat >> /etc/monero/monerod.conf << EOF
 
 # Tor integration
@@ -736,9 +800,8 @@ EOF
     ok "Tor configuration appended to monerod.conf"
 }
 
-# Install systemd service
 install_systemd() {
-    info "Creating systemd service..."
+    step "Creating systemd service..."
 
     local exec_line="/usr/local/bin/monerod --config-file /etc/monero/monerod.conf --non-interactive"
     if $USE_BOOTSTRAP; then
@@ -760,13 +823,29 @@ Restart=on-failure
 RestartSec=30
 StandardOutput=journal
 StandardError=journal
+# monerod keeps a socket per peer, and the stock 1024 soft limit is too low.
+LimitNOFILE=16384
 ProtectSystem=strict
 ReadWritePaths=${DATA_DIR} /var/log/monero
 ProtectHome=yes
 PrivateTmp=true
+PrivateDevices=yes
 NoNewPrivileges=true
 CapabilityBoundingSet=
 RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+SystemCallArchitectures=native
+# No MemoryDenyWriteExecute here. RandomX verification JIT-compiles code
+# and needs writable+executable memory.
 
 [Install]
 WantedBy=multi-user.target
@@ -776,10 +855,9 @@ EOF
     ok "Systemd service created at /etc/systemd/system/monerod.service"
 }
 
-# Install weekly ban list auto-update timer
 install_ban_list_timer() {
     if [[ ! -f "$BAN_LIST_PATH" ]]; then
-        warn "Ban list file not present - skipping auto-update timer."
+        warn "Ban list file not present, skipping auto-update timer."
         return 0
     fi
 
@@ -791,9 +869,8 @@ set -euo pipefail
 tmpdir="\$(mktemp -d)"
 gpghome="\$(mktemp -d)"
 chmod 700 "\$gpghome"
-trap "rm -rf '\$tmpdir' '\$gpghome'" EXIT
+trap 'rm -rf "\$tmpdir" "\$gpghome"' EXIT
 
-# Download ban list and detached signatures
 wget -qO "\$tmpdir/ban_list.txt"   "${BAN_LIST_URL}"              || { echo "Ban list download failed";      exit 1; }
 wget -qO "\$tmpdir/boog900.sig"    "${BAN_LIST_BOOG900_SIG_URL}"  || { echo "boog900 sig download failed";   exit 1; }
 wget -qO "\$tmpdir/Rucknium.sig"   "${BAN_LIST_RUCKNIUM_SIG_URL}" || { echo "Rucknium sig download failed";  exit 1; }
@@ -809,13 +886,11 @@ wget -qO "\$tmpdir/jeffro256.asc"  "${BAN_LIST_JEFFRO256_KEY_URL}" || { echo "je
 GNUPGHOME="\$gpghome" gpg --quiet --import \
     "\$tmpdir/boog900.asc" "\$tmpdir/rucknium.asc" "\$tmpdir/jeffro256.asc" 2>/dev/null
 
-# Verify key fingerprints
 for fp in "${BAN_LIST_BOOG900_FP}" "${BAN_LIST_RUCKNIUM_FP}" "${BAN_LIST_JEFFRO256_FP}"; do
     GNUPGHOME="\$gpghome" gpg --list-keys --with-colons "\$fp" &>/dev/null \
         || { echo "GPG fingerprint mismatch: \$fp"; exit 1; }
 done
 
-# Verify all three detached signatures
 for signer in boog900 Rucknium jeffro256; do
     GNUPGHOME="\$gpghome" gpg --status-fd 1 --verify \
         "\$tmpdir/\${signer}.sig" "\$tmpdir/ban_list.txt" 2>/dev/null \
@@ -825,12 +900,14 @@ done
 
 # Only install and restart if the ban list actually changed
 if [[ -f "${BAN_LIST_PATH}" ]] && cmp -s "\$tmpdir/ban_list.txt" "${BAN_LIST_PATH}"; then
-    echo "Ban list unchanged - no restart needed"
+    echo "Ban list unchanged, no restart needed"
     exit 0
 fi
 
-count="\$(grep -cv '^\s*#\|^\s*\$' "\$tmpdir/ban_list.txt" 2>/dev/null || echo 0)"
-install -m 640 -o monero -g monero "\$tmpdir/ban_list.txt" "${BAN_LIST_PATH}"
+# Keep this awk program in sync with BAN_COUNT_AWK in monerod-setup.sh.
+count="\$(awk 'NF && \$1 !~ /^#/ {n++} END {print n+0}' "\$tmpdir/ban_list.txt")"
+[[ "\$count" -ge 10 ]] || { echo "Ban list appears invalid (\$count entries)"; exit 1; }
+install -m 640 -o root -g monero "\$tmpdir/ban_list.txt" "${BAN_LIST_PATH}"
 echo "Ban list updated and GPG-verified: \$count entries"
 systemctl try-restart monerod
 SCRIPT
@@ -867,10 +944,10 @@ EOF
     ok "Ban list update timer installed (runs weekly, try-restarts monerod only when the list changes)"
 }
 
-# Print summary
 print_summary() {
+    local elapsed="$SECONDS"
     echo ""
-    echo -e "${BOLD}${GREEN}=== Installation Complete ===${NC}"
+    echo -e "${BOLD}${ORANGE}=== Installation complete in $((elapsed / 60))m $((elapsed % 60))s ===${NC}"
     echo ""
 
     echo -e "  ${BOLD}File locations:${NC}"
@@ -880,7 +957,7 @@ print_summary() {
     echo "    Binary:         /usr/local/bin/monerod"
     if [[ -f "$BAN_LIST_PATH" ]]; then
         local ban_count
-        ban_count="$(grep -cv '^\s*#\|^\s*$' "$BAN_LIST_PATH" 2>/dev/null || echo '?')"
+        ban_count="$(count_ban_entries "$BAN_LIST_PATH")"
         if ! $SKIP_SYSTEMD; then
             echo "    Ban list:       ${BAN_LIST_PATH} (${ban_count} entries, updates weekly)"
         else
@@ -890,22 +967,15 @@ print_summary() {
 
     echo ""
     echo -e "  ${BOLD}Credentials:${NC}"
-    echo "    RPC login:      ${RPC_USER}:${RPC_PASSWORD}"
+    echo "    RPC user:       ${RPC_USER}"
+    echo "    RPC password:   saved to /etc/monero/rpc_credentials"
+    echo "                    (not echoed here, sudo cat the file to view it)"
     echo "    RPC (local):    127.0.0.1:18089"
-    echo "    Keep this password private."
 
     if $INSTALL_TOR && [[ -n "${ONION_ADDR:-}" ]]; then
         echo "    RPC (Tor):      ${ONION_ADDR}:18089"
         echo "    Tor keys:       /var/lib/tor/monerod/"
     fi
-
-    {
-        echo "# Monero RPC credentials - $(date)"
-        echo "rpc-login=${RPC_USER}:${RPC_PASSWORD}"
-    } > /etc/monero/rpc_credentials
-    chmod 600 /etc/monero/rpc_credentials
-    chown monero:monero /etc/monero/rpc_credentials
-    echo "    Credentials file: /etc/monero/rpc_credentials"
 
     if ! $SKIP_SYSTEMD; then
         echo ""
@@ -937,12 +1007,14 @@ print_summary() {
         echo ""
         echo -e "  ${BOLD}${YELLOW}Reminder:${NC} Back up Tor keys to keep this onion address:"
         echo "    sudo cp -r /var/lib/tor/monerod/ /secure/backup/"
-        echo "    (The file hs_ed25519_secret_key is your identity - lose it and"
+        echo "    (The file hs_ed25519_secret_key is your identity. Lose it and"
         echo "     your .onion address changes permanently.)"
         echo ""
         echo -e "  ${BOLD}Verify Tor reachability after monerod starts:${NC}"
-        echo "    curl --socks5-hostname 127.0.0.1:9050 http://${ONION_ADDR:-<onion>}:18089/get_info"
-        echo "    (Hidden service descriptor publication can take a few minutes after first start.)"
+        echo "    curl --digest -u ${RPC_USER}:<password> --socks5-hostname 127.0.0.1:9050 \\"
+        echo "        http://${ONION_ADDR:-<onion>}:18089/get_info"
+        echo "    (Restricted RPC requires the login. A 401 still proves the onion is reachable."
+        echo "     Hidden service descriptor publication can take a few minutes after first start.)"
     fi
 
     echo ""
@@ -952,6 +1024,7 @@ main() {
     local used_defaults=false
     [[ $# -eq 0 ]] && used_defaults=true
     parse_flags "$@"
+    print_banner
 
     if ! $DRY_RUN; then
         require_root
@@ -977,6 +1050,12 @@ main() {
             die "Install cancelled. No changes were made."
         fi
     fi
+
+    # Fixed steps: preflight, dependencies, user/dirs, Monero CLI, config.
+    TOTAL_STEPS=5
+    $INSTALL_BAN_LIST && TOTAL_STEPS=$((TOTAL_STEPS + 1))
+    $INSTALL_TOR && TOTAL_STEPS=$((TOTAL_STEPS + 1))
+    $SKIP_SYSTEMD || TOTAL_STEPS=$((TOTAL_STEPS + 1))
 
     preflight
     log "Starting install: node_type=${NODE_TYPE} tor=${INSTALL_TOR} bootstrap=${USE_BOOTSTRAP}"

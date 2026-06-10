@@ -5,10 +5,38 @@ on:
   pull_request:
 
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
       - run: bash -n monerod-setup.sh
       - run: shellcheck monerod-setup.sh
+      - name: shellcheck the generated ban-list updater
+        run: |
+          sed -n '/cat > "\$BAN_LIST_UPDATER" << SCRIPT/,/^SCRIPT$/p' monerod-setup.sh \
+            | sed '1d;$d' | sed 's/\\\$/$/g' > /tmp/updater.sh
+          bash -n /tmp/updater.sh
+          shellcheck /tmp/updater.sh
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./monerod-setup.sh --help
+      - run: ./monerod-setup.sh --version
+      - run: ./monerod-setup.sh --dry-run
+      - run: ./monerod-setup.sh --tor --public-p2p --bandwidth-down 0 --dry-run
+      - name: interactive dry run with piped answers
+        run: |
+          printf '1\n\n\nn\nn\ny\n\n0\n0\ny\ny\n\n' \
+            | ./monerod-setup.sh --interactive --dry-run
+      - name: bad flags are rejected
+        run: |
+          ! ./monerod-setup.sh --node-type weird --dry-run
+          ! ./monerod-setup.sh --data-dir relative --dry-run
+          ! ./monerod-setup.sh --data-dir /etc --dry-run
+          ! ./monerod-setup.sh --rpc-password 'a:b' --dry-run
+          ! ./monerod-setup.sh --rpc-user 'bad user' --dry-run
+          ! ./monerod-setup.sh --bandwidth-down abc --dry-run
+          ! ./monerod-setup.sh --bogus
