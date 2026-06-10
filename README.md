@@ -12,6 +12,10 @@ Run it with no flags and you get a private pruned node with local-only RPC.
 That's the setup most people actually want: good enough for a personal wallet
 or a local dashboard, without exposing RPC to the internet.
 
+The repo also ships `monerod-update.sh`, a small companion script that checks
+for a newer Monero release and installs it after asking you. See
+[Updating monerod](#updating-monerod).
+
 What makes it nice to run:
 
 - **Verified before it runs.** Every binary is checked against binaryFate's GPG signature and a SHA256 from the signed hash file. If anything looks off, the install stops instead of running something it can't trust.
@@ -32,6 +36,7 @@ What makes it nice to run:
 - [What dry-run does not verify](#what-dry-run-does-not-verify)
 - [How the binaries get verified](#how-the-binaries-get-verified)
 - [Checking on the node](#checking-on-the-node)
+- [Updating monerod](#updating-monerod)
 - [Tor](#tor)
 - [Why bootstrap is on by default](#why-bootstrap-is-on-by-default)
 - [Re-running it](#re-running-it)
@@ -55,14 +60,15 @@ Clone the repo:
 ```bash
 git clone https://github.com/0xCatmeat/monerod-setup.git
 cd monerod-setup
-chmod +x monerod-setup.sh
+chmod +x monerod-setup.sh monerod-update.sh
 ```
 
-Or just grab the one file:
+Or just grab the files:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/0xCatmeat/monerod-setup/main/monerod-setup.sh
-chmod +x monerod-setup.sh
+curl -fsSLO https://raw.githubusercontent.com/0xCatmeat/monerod-setup/main/monerod-update.sh
+chmod +x monerod-setup.sh monerod-update.sh
 ```
 
 ## Quick start
@@ -137,15 +143,17 @@ sudo ./monerod-setup.sh --data-dir /mnt/monero \
 - The latest official Monero CLI from `downloads.getmonero.org`. The version is
   read straight from Monero's signed hash file, so you always get the current
   release without the script going stale.
-- `monerod` in `/usr/local/bin/` (plus the wallet binaries from the same archive)
+- `monerod` in `/usr/local/bin/`, plus the wallet binaries and the
+  `monero-blockchain-*` utilities (prune, import, export, and friends) from the
+  same archive
 - A `monero` system user that the daemon runs as
 - A config at `/etc/monero/monerod.conf`
 - Your RPC login saved to `/etc/monero/rpc_credentials`
 - Blockchain data under `/var/lib/monero/.bitmonero/`
 - Logs at `/var/log/monero/monerod.log`
 - A Tor hidden service in `/var/lib/tor/monerod/`, if you pass `--tor`
-- A systemd unit at `/etc/systemd/system/monerod.service`, unless you skip it
-- A weekly timer that refreshes the ban list, unless you skip the ban list or systemd
+- A systemd unit at `/etc/systemd/system/monerod.service`
+- A weekly timer that refreshes the ban list, unless you skip the ban list
 - An install log at `/var/log/monero/install.log`
 
 The restricted RPC the script configures binds to `127.0.0.1:18089`. monerod
@@ -164,9 +172,6 @@ more inbound P2P peers.
 It doesn't create a public clearnet RPC endpoint. Restricted RPC stays on
 `127.0.0.1:18089`. If `--tor` is enabled, the script adds onion RPC on port
 `18089` so your own remote wallet can connect over Tor with the RPC login.
-
-`--public-node` also works as an alias, but `--public-p2p` is clearer about what
-the script exposes.
 
 ## Firewall notes
 
@@ -203,17 +208,14 @@ wallet access, use `--tor` and connect through the `.onion` address.
 | `--rpc-user USER` | `monero` | Restricted RPC username. Use letters, numbers, dots, underscores, or hyphens. |
 | `--rpc-password PASS` | prompt | Set it here, or leave it and pick one at the prompt. Press Enter at the prompt to generate a random password. Spaces and `:` are refused because they can break `rpc-login=user:password`. |
 | `--public-p2p` | off | Advertise P2P and take more inbound peers. Clearnet RPC still stays on localhost. |
-| `--public-node` | off | Same behavior as `--public-p2p`, kept as an alias. |
 | `--tor` | off | Use an existing Tor install, or install Tor if missing, then create a hidden service. |
 | `--no-bootstrap` | off | Turn off the bootstrap helper during the first sync. |
 | `--bootstrap-addr ADDR` | `node.sethforprivacy.com:18089` | Which bootstrap daemon to lean on. Also turns the bootstrap helper on. |
 | `--bandwidth-down KBPS` | `8192` | Download cap in kB/s. `0` means uncapped. |
 | `--bandwidth-up KBPS` | `4096` | Upload cap in kB/s. `0` means uncapped. |
-| `--no-systemd` | off | Do not write a systemd service. |
 | `--no-ban-list` | off | Skip the spy-node ban list and its update timer. |
 | `--interactive` | off | Ask guided setup questions instead of making you compose flags. Any flags you pass first become the prompt defaults. |
 | `--dry-run` | off | Show the install plan and exit before package, file, service, or Tor changes. Useful with `--interactive`. |
-| `--version` | | Print the script version and exit. |
 | `--help` | | Print usage and exit. |
 
 A note on `0` for the bandwidth caps: monerod has no real "unlimited" value.
@@ -253,7 +255,7 @@ A few other things it does to keep you out of trouble:
 
 - RPC stays on loopback unless you go through Tor.
 - `enable-dns-blocklist=1` always goes into the config.
-- `hide-my-port=1` is on unless you pass `--public-p2p` or `--public-node`.
+- `hide-my-port=1` is on unless you pass `--public-p2p`.
 - The config, ban list, and credentials file are owned `root:monero`, so the
   daemon can read them but a compromised daemon can't rewrite them.
 - The systemd unit runs locked down: `ProtectSystem=strict`, `ProtectHome=yes`,
@@ -289,6 +291,36 @@ let it prompt for the password:
 ```bash
 monerod --rpc-login monero status
 ```
+
+## Updating monerod
+
+When a new Monero release comes out, run the companion script:
+
+```bash
+sudo ./monerod-update.sh
+```
+
+It reads the installed version from `monerod --version`, fetches the latest
+release through the same trust chain the installer uses (binaryFate's GPG key,
+signed hash file, SHA256 check), and tells you whether an update exists. If
+one does, it asks before touching anything. Pass `--yes` to skip the prompt.
+
+On a yes it downloads and verifies the new binaries first, then stops the
+daemon gracefully through systemd, copies the current binaries to
+`/var/backups/monero/<old-version>/`, swaps in the new ones, and starts the
+daemon back up. If anything fails before the swap, the running node is left
+alone. If the daemon won't start afterwards, the script prints the journal
+and the one-line restore command for the backup.
+
+A few things worth knowing:
+
+- Updates never need a blockchain resync. Database migrations, when a release
+  has one, run automatically on the next start.
+- monerod has a built-in `update` command, but the Monero docs themselves
+  recommend not using it. The config this installer writes disables it
+  (`check-updates=disabled`) in favor of this verified path.
+- If the node was stopped when you ran the update, it stays stopped. The
+  script only restarts what it stopped.
 
 ## Tor
 
@@ -355,6 +387,9 @@ One catch: if you let it auto-generate the RPC password, a re-run generates a
 new one and rewrites `rpc_credentials`. Anything already using the old password
 (a wallet, a dashboard) will stop connecting until you update it. Pass
 `--rpc-password` to pin a password and avoid the surprise.
+
+If all you want is newer binaries, use `monerod-update.sh` instead. It swaps
+the binaries and leaves your config and credentials exactly as they are.
 
 ## When something breaks
 

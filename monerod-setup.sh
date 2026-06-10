@@ -5,7 +5,6 @@
 
 set -euo pipefail
 
-readonly VERSION="1.1.0"
 readonly MONERO_DL_BASE="https://downloads.getmonero.org/cli"
 readonly MONERO_HASHES_URL="https://www.getmonero.org/downloads/hashes.txt"
 readonly MONERO_GPG_KEY_URL="https://raw.githubusercontent.com/monero-project/monero/master/utils/gpg_keys/binaryfate.asc"
@@ -41,7 +40,6 @@ USE_BOOTSTRAP=true
 BOOTSTRAP_ADDR="node.sethforprivacy.com:18089"
 BANDWIDTH_DOWN=8192
 BANDWIDTH_UP=4096
-SKIP_SYSTEMD=false
 INSTALL_BAN_LIST=true
 INTERACTIVE=false
 DRY_RUN=false
@@ -75,7 +73,7 @@ step() {
 
 print_banner() {
     echo ""
-    echo -e "  ${ORANGE}${BOLD}monerod-setup${NC} ${BOLD}v${VERSION}${NC}"
+    echo -e "  ${ORANGE}${BOLD}monerod-setup${NC}"
     echo "  Verified Monero node installer for Debian/Ubuntu"
     echo ""
 }
@@ -316,12 +314,6 @@ interactive_setup() {
     BANDWIDTH_DOWN="$(ask_number "Download limit in kB/s, 0 for uncapped" "$BANDWIDTH_DOWN")"
     BANDWIDTH_UP="$(ask_number "Upload limit in kB/s, 0 for uncapped" "$BANDWIDTH_UP")"
 
-    if ask_yes_no "Create a systemd service?" "$([[ "$SKIP_SYSTEMD" == true ]] && echo false || echo true)"; then
-        SKIP_SYSTEMD=false
-    else
-        SKIP_SYSTEMD=true
-    fi
-
     if ask_yes_no "Install and auto-update the verified spy-node ban list?" "$INSTALL_BAN_LIST"; then
         INSTALL_BAN_LIST=true
     else
@@ -349,17 +341,14 @@ ${BOLD}Options:${NC}
   --rpc-user USER         restricted RPC username (default: monero)
   --rpc-password PASS     restricted RPC password (default: prompt)
   --public-p2p            advertise P2P and accept more inbound peers. RPC stays local-only
-  --public-node           same as --public-p2p
   --tor                   use or install Tor and configure hidden service
   --no-bootstrap          disable bootstrap daemon for initial sync
   --bootstrap-addr ADDR   bootstrap daemon address (default: node.sethforprivacy.com:18089)
   --bandwidth-down KBPS   download limit in kB/s (default: 8192, 0=uncapped)
   --bandwidth-up KBPS     upload limit in kB/s (default: 4096, 0=uncapped)
-  --no-systemd            skip systemd service creation
   --no-ban-list           skip ban list download and auto-update timer
   --interactive           guided terminal setup
   --dry-run               show the install plan and exit without changing anything
-  --version               show the script version
   --help                  show this help
 
 ${BOLD}Examples:${NC}
@@ -380,22 +369,16 @@ parse_flags() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --help)      usage ;;
-            --version)   echo "${SCRIPT_NAME} v${VERSION}"; exit 0 ;;
             --node-type) require_value "$1" "${2:-}"; NODE_TYPE="$2"; shift ;;
             --data-dir)  require_value "$1" "${2:-}"; DATA_DIR="$2"; shift ;;
             --rpc-user)  require_value "$1" "${2:-}"; RPC_USER="$2"; shift ;;
             --rpc-password) require_value "$1" "${2:-}"; RPC_PASSWORD="$2"; RPC_PASSWORD_AUTO=false; shift ;;
             --public-p2p)   PUBLIC_P2P=true ;;
-            --public-node)
-                PUBLIC_P2P=true
-                warn "--public-node still works, but --public-p2p is clearer. This only advertises P2P and doesn't expose clearnet RPC."
-                ;;
             --tor)          INSTALL_TOR=true ;;
             --no-bootstrap) USE_BOOTSTRAP=false ;;
             --bootstrap-addr) require_value "$1" "${2:-}"; BOOTSTRAP_ADDR="$2"; USE_BOOTSTRAP=true; shift ;;
             --bandwidth-down) require_value "$1" "${2:-}"; BANDWIDTH_DOWN="$2"; shift ;;
             --bandwidth-up)   require_value "$1" "${2:-}"; BANDWIDTH_UP="$2"; shift ;;
-            --no-systemd)  SKIP_SYSTEMD=true ;;
             --no-ban-list) INSTALL_BAN_LIST=false ;;
             --interactive) INTERACTIVE=true ;;
             --dry-run)     DRY_RUN=true ;;
@@ -424,11 +407,6 @@ print_install_plan() {
     fi
     echo "    Download cap:   $(format_bandwidth "$BANDWIDTH_DOWN")"
     echo "    Upload cap:     $(format_bandwidth "$BANDWIDTH_UP")"
-    if ! $SKIP_SYSTEMD; then
-        echo "    Systemd unit:   yes"
-    else
-        echo "    Systemd unit:   no"
-    fi
     echo "    Ban list:       ${INSTALL_BAN_LIST}"
     echo "    Dry run:        ${DRY_RUN}"
 }
@@ -578,9 +556,9 @@ install_monero() {
 
     info "  Extracting binaries..."
     tar -xjf "${tmpdir}/${archive}" -C "$tmpdir" --strip-components=1
-    for bin in monerod monero-wallet-cli monero-wallet-rpc monero-blockchain-*; do
-        if [[ -f "${tmpdir}/${bin}" ]]; then
-            install -m 755 "${tmpdir}/${bin}" /usr/local/bin/
+    for bin in "${tmpdir}/monerod" "${tmpdir}/monero-wallet-cli" "${tmpdir}/monero-wallet-rpc" "${tmpdir}"/monero-blockchain-*; do
+        if [[ -f "$bin" ]]; then
+            install -m 755 "$bin" /usr/local/bin/
         fi
     done
 
@@ -958,11 +936,7 @@ print_summary() {
     if [[ -f "$BAN_LIST_PATH" ]]; then
         local ban_count
         ban_count="$(count_ban_entries "$BAN_LIST_PATH")"
-        if ! $SKIP_SYSTEMD; then
-            echo "    Ban list:       ${BAN_LIST_PATH} (${ban_count} entries, updates weekly)"
-        else
-            echo "    Ban list:       ${BAN_LIST_PATH} (${ban_count} entries, no timer with --no-systemd)"
-        fi
+        echo "    Ban list:       ${BAN_LIST_PATH} (${ban_count} entries, updates weekly)"
     fi
 
     echo ""
@@ -977,31 +951,20 @@ print_summary() {
         echo "    Tor keys:       /var/lib/tor/monerod/"
     fi
 
-    if ! $SKIP_SYSTEMD; then
-        echo ""
-        echo -e "  ${BOLD}Systemd:${NC}"
-        echo "    Unit:           /etc/systemd/system/monerod.service"
+    echo ""
+    echo -e "  ${BOLD}Systemd:${NC}"
+    echo "    Unit:           /etc/systemd/system/monerod.service"
 
-        if $USE_BOOTSTRAP; then
-            echo "    Bootstrap:      ${BOOTSTRAP_ADDR}"
-        fi
+    if $USE_BOOTSTRAP; then
+        echo "    Bootstrap:      ${BOOTSTRAP_ADDR}"
     fi
 
     echo ""
     echo -e "  ${BOLD}${GREEN}To start the daemon:${NC}"
-    if ! $SKIP_SYSTEMD; then
-        echo "    monerod is installed but not started automatically."
-        echo "    sudo systemctl start monerod"
-        echo "    sudo systemctl enable monerod       # auto-start on boot"
-        echo "    sudo journalctl -u monerod -f       # watch sync"
-    else
-        if $USE_BOOTSTRAP; then
-            echo "    monerod --config-file /etc/monero/monerod.conf --non-interactive \\"
-            echo "        --bootstrap-daemon-address=${BOOTSTRAP_ADDR}"
-        else
-            echo "    monerod --config-file /etc/monero/monerod.conf --non-interactive"
-        fi
-    fi
+    echo "    monerod is installed but not started automatically."
+    echo "    sudo systemctl start monerod"
+    echo "    sudo systemctl enable monerod       # auto-start on boot"
+    echo "    sudo journalctl -u monerod -f       # watch sync"
 
     if $INSTALL_TOR; then
         echo ""
@@ -1051,11 +1014,10 @@ main() {
         fi
     fi
 
-    # Fixed steps: preflight, dependencies, user/dirs, Monero CLI, config.
-    TOTAL_STEPS=5
+    # Fixed steps: preflight, dependencies, user/dirs, Monero CLI, config, systemd.
+    TOTAL_STEPS=6
     $INSTALL_BAN_LIST && TOTAL_STEPS=$((TOTAL_STEPS + 1))
     $INSTALL_TOR && TOTAL_STEPS=$((TOTAL_STEPS + 1))
-    $SKIP_SYSTEMD || TOTAL_STEPS=$((TOTAL_STEPS + 1))
 
     preflight
     log "Starting install: node_type=${NODE_TYPE} tor=${INSTALL_TOR} bootstrap=${USE_BOOTSTRAP}"
@@ -1072,11 +1034,9 @@ main() {
         setup_tor
     fi
 
-    if ! $SKIP_SYSTEMD; then
-        install_systemd
-        if $INSTALL_BAN_LIST; then
-            install_ban_list_timer
-        fi
+    install_systemd
+    if $INSTALL_BAN_LIST; then
+        install_ban_list_timer
     fi
 
     print_summary

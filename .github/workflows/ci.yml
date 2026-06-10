@@ -12,6 +12,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
       - run: bash -n monerod-setup.sh
       - run: shellcheck monerod-setup.sh
+      - run: bash -n monerod-update.sh
+      - run: shellcheck monerod-update.sh
       - name: shellcheck the generated ban-list updater
         run: |
           sed -n '/cat > "\$BAN_LIST_UPDATER" << SCRIPT/,/^SCRIPT$/p' monerod-setup.sh \
@@ -24,12 +26,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ./monerod-setup.sh --help
-      - run: ./monerod-setup.sh --version
       - run: ./monerod-setup.sh --dry-run
       - run: ./monerod-setup.sh --tor --public-p2p --bandwidth-down 0 --dry-run
       - name: interactive dry run with piped answers
         run: |
-          printf '1\n\n\nn\nn\ny\n\n0\n0\ny\ny\n\n' \
+          printf '1\n\n\nn\nn\ny\n\n0\n0\ny\n\n' \
             | ./monerod-setup.sh --interactive --dry-run
       - name: bad flags are rejected
         run: |
@@ -40,3 +41,5 @@ jobs:
           ! ./monerod-setup.sh --rpc-user 'bad user' --dry-run
           ! ./monerod-setup.sh --bandwidth-down abc --dry-run
           ! ./monerod-setup.sh --bogus
+      - name: updater rejects bad flags
+        run: "! ./monerod-update.sh --bogus"
